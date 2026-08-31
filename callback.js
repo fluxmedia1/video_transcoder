@@ -9,42 +9,57 @@ function signPayload(body, timestamp) {
   return crypto.createHmac("sha256", ECS_SECRET).update(payload).digest("hex");
 }
 
+// Retry transient callback failures with exponential backoff. The signature is
+// re-computed each attempt because the backend enforces a 5-minute timestamp skew.
+async function postSignedWithRetry(url, bodyObj, { attempts = 4, baseDelayMs = 2000 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const body = JSON.stringify(bodyObj);
+    const timestamp = Date.now().toString();
+    const signature = signPayload(body, timestamp);
+    try {
+      const response = await axios.post(url, bodyObj, {
+        headers: {
+          "Content-Type": "application/json",
+          "X-ECS-Signature": signature,
+          "X-ECS-Timestamp": timestamp,
+        },
+        timeout: 15000,
+      });
+      return response;
+    } catch (err) {
+      lastErr = err;
+      const status = err.response?.status;
+      console.error(`Callback attempt ${attempt}/${attempts} failed (${status || err.message})`);
+      // 4xx (other than 429) won't succeed on retry
+      if (status && status >= 400 && status < 500 && status !== 429) break;
+      if (attempt < attempts) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** (attempt - 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function sendProcessing(callbackBaseUrl, videoId) {
   console.log("=== Sending Processing Status ===");
   console.log("CALLBACK_BASE_URL =", callbackBaseUrl);
   console.log("Video ID:", videoId);
   console.log("URL:", `${callbackBaseUrl}/${videoId}/processing`);
   
-  const bodyObj = {}; // Empty object
-  const body = JSON.stringify(bodyObj); 
-  const timestamp = Date.now().toString();
-  const signature = signPayload(body, timestamp);
-
-  console.log("Body:", body);
-  console.log("Timestamp:", timestamp);
-  console.log("Signature:", signature);
-
   try {
-    const response = await axios.post(`${callbackBaseUrl}/${videoId}/processing`, bodyObj, {
-      headers: {
-        "Content-Type": "application/json",
-        "X-ECS-Signature": signature,
-        "X-ECS-Timestamp": timestamp,
-      }
-    });
-
+    const response = await postSignedWithRetry(`${callbackBaseUrl}/${videoId}/processing`, {}, { attempts: 2 });
     console.log("=== Processing Status SUCCESS ===");
     console.log("Status:", response.status);
   } catch (err) {
+    // Non-fatal: the completed/failed callback still settles the final state
     console.error("=== Processing Status FAILED ===");
     console.error("Status:", err.response?.status);
-    console.error("Status Text:", err.response?.statusText);
-    console.error("Response Data:", JSON.stringify(err.response?.data));
     console.error("Error Message:", err.message);
   }
 }
 
-async function sendCompletion(callbackBaseUrl, videoId, variants) {
+async function sendCompletion(callbackBaseUrl, videoId, variants, metadata = {}) {
   console.log("=== Sending Completion Status ===");
   console.log("CALLBACK_BASE_URL =", callbackBaseUrl);
   console.log("Video ID (raw):", videoId);
@@ -73,71 +88,37 @@ async function sendCompletion(callbackBaseUrl, videoId, variants) {
       s3Key: v.s3Key,
       url: `https://${process.env.S3_PROCESSED_BUCKET}.s3.amazonaws.com/${v.s3Key}`,
       contentType: v.contentType || "video/mp4"
-    }))
+    })),
+    durationSeconds: metadata.durationSeconds ?? null,
+    sourceResolution: metadata.sourceResolution ?? null
   };
 
-  const body = JSON.stringify(bodyObj);
-  const timestamp = Date.now().toString();
-  const signature = signPayload(body, timestamp);
-
   console.log("URL:", `${callbackBaseUrl}/${videoId}/completed`);
-  console.log("Body:", body);
-  console.log("Timestamp:", timestamp);
-  console.log("Signature:", signature);
+  console.log("Body:", JSON.stringify(bodyObj));
 
-  try {
-    const response = await axios.post(`${callbackBaseUrl}/${videoId}/completed`, bodyObj, {
-      headers: {
-        "Content-Type": "application/json",
-        "X-ECS-Signature": signature,
-        "X-ECS-Timestamp": timestamp,
-      }
-    });
-
-    console.log("=== Callback SUCCESS ===");
-    console.log("Status:", response.status);
-    console.log("Response:", JSON.stringify(response.data));
-  } catch (err) {
-    console.error("=== Callback FAILED ===");
-    console.error("Status:", err.response?.status);
-    console.error("Status Text:", err.response?.statusText);
-    console.error("Response Data:", JSON.stringify(err.response?.data));
-    console.error("Response Headers:", JSON.stringify(err.response?.headers));
-    console.error("Error Message:", err.message);
-    
-    if (err.response?.data) {
-      console.error("Detailed Error:", err.response.data);
-    }
-  }
+  // A lost completion callback would strand the video in PROCESSING, so this
+  // one retries and, if it still fails, throws — the task then exits non-zero.
+  const response = await postSignedWithRetry(`${callbackBaseUrl}/${videoId}/completed`, bodyObj);
+  console.log("=== Callback SUCCESS ===");
+  console.log("Status:", response.status);
+  console.log("Response:", JSON.stringify(response.data));
 }
 
 async function sendFailure(callbackBaseUrl, videoId) {
   console.log("=== Sending Failure Status ===");
   console.log("CALLBACK_BASE_URL =", callbackBaseUrl);
   
-  const body = "";
-  const timestamp = Date.now().toString();
-  const signature = signPayload(body, timestamp);
-
   console.log("URL:", `${callbackBaseUrl}/${videoId}/failed`);
-  console.log("Timestamp:", timestamp);
-  console.log("Signature:", signature);
 
   try {
-    const response = await axios.post(`${callbackBaseUrl}/${videoId}/failed`, {}, {
-      headers: {
-        "X-ECS-Signature": signature,
-        "X-ECS-Timestamp": timestamp,
-      }
-    });
-
+    // Sign the same "{}" body that is actually sent (signing "" here used to
+    // make every failure callback fail HMAC validation on the backend).
+    const response = await postSignedWithRetry(`${callbackBaseUrl}/${videoId}/failed`, {});
     console.log("=== Failure Callback SUCCESS ===");
     console.log("Status:", response.status);
   } catch (err) {
     console.error("=== Failure Callback FAILED ===");
     console.error("Status:", err.response?.status);
-    console.error("Status Text:", err.response?.statusText);
-    console.error("Response Data:", JSON.stringify(err.response?.data));
     console.error("Error Message:", err.message);
   }
 }
