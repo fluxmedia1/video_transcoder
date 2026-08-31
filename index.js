@@ -1,5 +1,6 @@
 const { downloadFromS3, uploadToS3, uploadDirectoryToS3 } = require("./s3");
 const { transcodeAll } = require("./ffmpeg");
+const { probe } = require("./ffprobe");
 const { sendProcessing, sendCompletion, sendFailure } = require("./callback");
 
 const RAW_BUCKET = process.env.S3_RAW_BUCKET;
@@ -19,8 +20,12 @@ async function run() {
     console.log("Downloading original video...");
     await downloadFromS3(RAW_BUCKET, RAW_VIDEO_KEY, inputPath);
 
+    console.log("Probing source metadata...");
+    const meta = probe(inputPath);
+    console.log("Source metadata:", JSON.stringify(meta));
+
     console.log("Starting HLS transcoding...");
-    const variants = await transcodeAll(inputPath, VIDEO_ID);
+    const variants = await transcodeAll(inputPath, VIDEO_ID, meta.height);
 
     console.log("Uploading outputs...");
     for (const v of variants) {
@@ -51,7 +56,10 @@ async function run() {
       }
     ];
     
-    await sendCompletion(CALLBACK_URL, VIDEO_ID, callbackVariants);
+    await sendCompletion(CALLBACK_URL, VIDEO_ID, callbackVariants, {
+      durationSeconds: meta.durationSeconds,
+      sourceResolution: meta.width && meta.height ? `${meta.width}x${meta.height}` : null
+    });
 
     console.log("Transcoding COMPLETE.");
     process.exit(0);
